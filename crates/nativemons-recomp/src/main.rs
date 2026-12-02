@@ -1,5 +1,5 @@
 //! nativemons-recomp build <rom> <work dir> <library> [--cache <dir>] [--shared-hints <dir>] | check <library> |
-//! id <rom>: recompiles a player's own dump for Zakuro with no window, for the nativeMons launcher.
+//! id <rom> | prune <rom> <hints> <out>: recompiles a player's own dump for Zakuro with no window, for the nativeMons launcher.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -29,7 +29,8 @@ fn main() -> ExitCode {
         }
         Some("check") if args.len() == 2 => return check(Path::new(&args[1])),
         Some("id") if args.len() == 2 => title_id(Path::new(&args[1])).map(|(id, hash)| report(&format!("id {id:016X} {hash:016X}"))),
-        _ => Err("usage: nativemons-recomp build <rom> <work dir> <library> [--cache <dir>] [--shared-hints <dir>] | check <library> | id <rom>".to_owned()),
+        Some("prune") if args.len() == 4 => prune(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3])),
+        _ => Err("usage: nativemons-recomp build <rom> <work dir> <library> [--cache <dir>] [--shared-hints <dir>] | check <library> | id <rom> | prune <rom> <hints> <out>".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -135,6 +136,24 @@ fn title_id(rom: &Path) -> Result<(u64, u64), String> {
     let programs = recomp3ds::programs(&title, recomp3ds::Mods::default()).map_err(|e| format!("could not read the code, {e}"))?;
     let (_, exe) = programs.iter().find(|(name, _)| name == "executable").ok_or("the title has no executable")?;
     Ok((title.program_id(), build::code_hash(exe)))
+}
+
+/// writes to out only the hints this 3dsrecomp's own analysis doesn't find, the ones a build still needs.
+fn prune(rom: &Path, hints: &Path, out: &Path) -> Result<(), String> {
+    let title = recomp3ds::rom::Title::load(rom).map_err(|e| format!("could not load {}, {e}", rom.display()))?;
+    let programs = recomp3ds::programs(&title, recomp3ds::Mods::default()).map_err(|e| format!("could not read the code, {e}"))?;
+    let (_, exe) = programs.iter().find(|(name, _)| name == "executable").ok_or("the title has no executable")?;
+    let text = std::fs::read_to_string(hints).map_err(|e| format!("could not read {}, {e}", hints.display()))?;
+    let mut all = build::read_hints(&text);
+    all.sort_unstable();
+    all.dedup();
+    let code = exe.text.base..exe.text.end();
+    let inside: Vec<u32> = all.iter().copied().filter(|a| code.contains(&(a & !1))).collect();
+    let keep = build::new_functions(&recomp3ds::discover::analyze(exe), &inside);
+    let body: String = keep.iter().map(|a| format!("{a:08X}\n")).collect();
+    std::fs::write(out, body).map_err(|e| format!("could not write {}, {e}", out.display()))?;
+    report(&format!("kept {} of {} hints, {} outside the code", keep.len(), all.len(), all.len() - inside.len()));
+    Ok(())
 }
 
 /// adds the shared list for this exact code (<dir>/<title id>-<code hash>.hints, from players who shared theirs) to
