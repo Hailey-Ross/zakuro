@@ -1,4 +1,5 @@
-# Builds Zakuro and nativemons-recomp for Windows and publishes them for the nativeMons launcher.
+# Builds Zakuro and nativemons-recomp for Windows and publishes them for the nativeMons launcher. The Linux build is added
+# to the same release; a Linux failure never holds the Windows release back.
 # No games, keys, system files or recompiled game code: players build their own from their own dumps.
 name: nativeMons Windows release
 
@@ -57,3 +58,62 @@ jobs:
           gh release create "$tag" dist/zakuro-nativemons-windows-x64.zip \
             --target "$GITHUB_SHA" --title "Windows build ($tag)" \
             --notes "Zakuro and nativemons-recomp for the nativeMons launcher, built from this commit. Source and licenses are in this repository and fearkov/3dsrecomp. No games, keys, system files or recompiled game code are included."
+
+  # Ubuntu 22.04 (glibc 2.35): runs on that and anything newer, as upstream's own Linux release.
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tools and sound library headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang pkg-config libasound2-dev libudev-dev
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nativemons-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: nativemons-${{ runner.os }}-
+      - name: Build
+        run: cargo build --release --locked -p zakuro -p nativemons-recomp
+      - name: Package
+        run: |
+          rm -rf dist && mkdir -p dist/zakuro
+          cp target/release/zakuro target/release/nativemons-recomp dist/zakuro/
+          cp LICENSE dist/zakuro/LICENSE-zakuro.txt
+          mkdir -p dist/zakuro/hints
+          git fetch -q --depth 1 origin nativemons-hints && git archive FETCH_HEAD hints | tar -x -C dist/zakuro
+          rev=$(grep -A2 'name = "recomp3ds"' Cargo.lock | grep -oE '#[0-9a-f]{40}' | tr -d '#')
+          printf 'Zakuro with 3dsrecomp, for nativeMons\nBased on Zakuro (https://github.com/fearkov/zakuro, MIT) and 3dsrecomp %s (https://github.com/fearkov/3dsrecomp, MIT)\nSource: https://github.com/%s/tree/%s\n' \
+            "$rev" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > dist/zakuro/NATIVEMONS-BUILD.txt
+          if find dist -iregex '.*\.\(3ds\|cci\|cia\|cxi\|app\|sav\|c\|o\)$' -o -iregex '.*/[0-9a-f]\{16\}\.\(dll\|so\)' | grep .; then echo "Game data in the package"; exit 1; fi
+          tar -C dist -czf dist/zakuro-nativemons-linux-x64.tar.gz zakuro
+          ls -la dist
+      # As upstream's release: the packed program starts, draws its test pattern with no window and stops.
+      - name: Test
+        run: |
+          mkdir -p t && tar -xzf dist/zakuro-nativemons-linux-x64.tar.gz -C t
+          RUST_LOG=info timeout 300 t/zakuro/zakuro --test-pattern --headless 1 --mute
+          t/zakuro/nativemons-recomp check missing.so || true
+          rm -rf t
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zakuro-linux
+          path: dist/zakuro-nativemons-linux-x64.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  linux-publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zakuro-linux
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "windows-${GITHUB_SHA:0:9}" zakuro-nativemons-linux-x64.tar.gz --clobber -R "$GITHUB_REPOSITORY"
