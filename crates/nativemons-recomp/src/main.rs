@@ -149,11 +149,26 @@ fn prune(rom: &Path, hints: &Path, out: &Path) -> Result<(), String> {
     all.dedup();
     let code = exe.text.base..exe.text.end();
     let inside: Vec<u32> = all.iter().copied().filter(|a| code.contains(&(a & !1))).collect();
+    let not_code = inside.iter().filter(|&&a| !starts_like_code(&exe.text, a)).count();
+    let inside: Vec<u32> = inside.into_iter().filter(|&a| starts_like_code(&exe.text, a)).collect();
     let keep = build::new_functions(&recomp3ds::discover::analyze(exe), &inside);
     let body: String = keep.iter().map(|a| format!("{a:08X}\n")).collect();
     std::fs::write(out, body).map_err(|e| format!("could not write {}, {e}", out.display()))?;
-    report(&format!("kept {} of {} hints, {} outside the code", keep.len(), all.len(), all.len() - inside.len()));
+    report(&format!("kept {} of {} hints, {} outside the code, {} on data", keep.len(), all.len(), all.len() - inside.len() - not_code, not_code));
     Ok(())
+}
+
+/// players' findings can land on literals and tables inside the code: an ARM function starts with an unconditional
+/// instruction, and a Thumb one not on zero, an undefined opcode or the second half of a bl pair.
+fn starts_like_code(text: &recomp3ds::image::Segment, address: u32) -> bool {
+    if address & 1 == 1 {
+        match text.read16(address & !1) {
+            Some(h) => h != 0 && !matches!(h >> 11, 0b11101 | 0b11111) && h >> 8 != 0xDE,
+            None => false,
+        }
+    } else {
+        text.read32(address).is_some_and(|w| w >> 28 == 0xE)
+    }
 }
 
 /// adds the shared list for this exact code (<dir>/<title id>-<code hash>.hints, from players who shared theirs) to
@@ -202,4 +217,23 @@ fn key_of(id: &str, dir: &Path, source: &str) -> Result<String, String> {
         }
     }
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starts_like_code;
+    use recomp3ds::image::Segment;
+
+    #[test]
+    fn literals_and_tables_are_not_code() {
+        let words: [u32; 4] = [0xE92D4070, 0x0015B7D4, 0x00000000, 0xF800B5F7];
+        let text = Segment { base: 0x100000, bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        assert!(starts_like_code(&text, 0x100000));
+        assert!(!starts_like_code(&text, 0x100004));
+        assert!(!starts_like_code(&text, 0x100008));
+        assert!(!starts_like_code(&text, 0x100009));
+        assert!(starts_like_code(&text, 0x10000D));
+        assert!(!starts_like_code(&text, 0x10000F));
+        assert!(!starts_like_code(&text, 0x100010));
+    }
 }
