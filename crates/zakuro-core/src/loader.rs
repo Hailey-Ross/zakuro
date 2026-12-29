@@ -185,8 +185,10 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
                     );
                 }
                 system.recompiled = Some(library);
-                let text = exheader_text(&title);
-                system.hints = Some(crate::hints::Hints::new(&path, text));
+                // hints are for the game's own code, an update or a mod runs other code at the same addrs
+                if !modded && !updated {
+                    system.hints = Some(crate::hints::Hints::new(&path, exheader_text(&title)));
+                }
             }
             Err(error) => log::warn!("could not load {}, {error}, interpreting everything", path.display()),
         }
@@ -239,12 +241,10 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
     system.hints = None;
     system.recompiled = None;
     let mut library = crate::recompiled::Library::open(path).map_err(|error| format!("could not load {}, {error}", path.display()))?;
-    if !library.checks_itself() {
-        let modded = crate::mods::code(title, system.config.data_dir.as_deref()).is_ok_and(|(_, modded)| modded);
-        if modded || title.update().is_some() {
-            let what = if modded { "a mod" } else { "the update" };
-            return Err(format!("{what} changed the game's code and {} can't tell where", path.display()));
-        }
+    let modded = crate::mods::code(title, system.config.data_dir.as_deref()).is_ok_and(|(_, modded)| modded);
+    if !library.checks_itself() && (modded || title.update().is_some()) {
+        let what = if modded { "a mod" } else { "the update" };
+        return Err(format!("{what} changed the game's code and {} can't tell where", path.display()));
     }
     log::info!("running recompiled code from {} from here on, {}", path.display(), library.describe());
     let stale = library.check(&mut system.memory);
@@ -254,7 +254,9 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
     for module in &system.cro.modules {
         library.place(&module.name, module.base, &mut system.memory);
     }
-    system.hints = Some(crate::hints::Hints::new(path, text));
+    if !modded && title.update().is_none() {
+        system.hints = Some(crate::hints::Hints::new(path, text));
+    }
     system.recompiled = Some(library);
     Ok(())
 }
