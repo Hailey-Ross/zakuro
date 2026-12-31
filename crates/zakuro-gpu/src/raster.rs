@@ -2976,6 +2976,17 @@ fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
     }
 }
 
+/// the hardware scissor rect [left, bottom, right, top] in window coords when include mode (3) is on
+fn scissor(registers: &[u32]) -> Option<[i32; 4]> {
+    if registers[REG_SCISSORTEST_MODE] & 0x3 != 3 {
+        return None;
+    }
+    let xy = |word: u32| ((word & 0x3FF) as i32, ((word >> 16) & 0x3FF) as i32);
+    let (x1, y1) = xy(registers[REG_SCISSORTEST_POS]);
+    let (x2, y2) = xy(registers[REG_SCISSORTEST_DIM]);
+    Some([x1, y1, x2 + 1, y2 + 1])
+}
+
 /// assembles shaded vertices into triangles like the primitive config says and fills them w/ the current back end state
 /// returns the triangles drawn, none for arrays the GPU couldn't decode, the CPU decodes those then
 fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Resources, vertices: Vertices) -> Option<u32> {
@@ -2993,8 +3004,17 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let viewport_top = (viewport_y + viewport_height).round() as i32;
     let (buffer_width, buffer_height) = buffer_size(registers, viewport);
     let (target_width, target_height) = (buffer_width, buffer_height);
-    // drawing stays inside the viewport, its rows flipped on an upside down buffer
-    let (bottom, top) = ((viewport_y.round() as i32).max(0), viewport_top.min(buffer_height as i32));
+    // drawing stays inside the viewport (and hardware scissor when enabled), its rows flipped on an upside down buffer
+    let mut left = (viewport_x.round() as i32).max(0);
+    let mut right = viewport_right.min(buffer_width as i32);
+    let mut bottom = (viewport_y.round() as i32).max(0);
+    let mut top = viewport_top.min(buffer_height as i32);
+    if let Some([sx1, sy1, sx2, sy2]) = scissor(registers) {
+        left = left.max(sx1);
+        right = right.min(sx2);
+        bottom = bottom.max(sy1);
+        top = top.min(sy2);
+    }
     let (bottom, top) = match upside_down(registers) {
         true => (buffer_height as i32 - top, buffer_height as i32 - bottom),
         false => (bottom, top),
@@ -3049,9 +3069,9 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let state = DrawState {
         target: ColorTarget {
             addr: target_addr,
-            left: (viewport_x.round() as i32).max(0),
+            left,
             bottom,
-            right: viewport_right.min(buffer_width as i32),
+            right,
             top,
             buffer_width,
             buffer_height,
@@ -3709,6 +3729,33 @@ mod tests {
         }
     }
 
+    /// hardware scissor in include mode (3) clips drawing to [x1..=x2] x [y1..=y2] in window coords (y up)
+    #[test]
+    fn hardware_scissor_include_clips_drawing_to_the_rect() {
+        let mut registers = target_registers();
+        registers[REG_SCISSORTEST_MODE] = 3;
+        registers[REG_SCISSORTEST_POS] = 2 | (1 << 16); // x1 = 2, y1 = 1
+        registers[REG_SCISSORTEST_DIM] = 5 | (4 << 16); // x2 = 5, y2 = 4 (inclusive -> 4x4 = 16 pixels)
+        let mut memory = ConsoleMemory::default();
+        assert_eq!(rasterize_shaded(&registers, &mut memory, &mut Resources::default(), &cover(-0.5, RED)), 16);
+        for row in 0..8 {
+            let y = 7 - row;
+            for x in 0..8 {
+                let index = crate::format::morton_offset(x, row, 8, 1);
+                let mut raw = [0u8; 4];
+                memory.read(COLOR + index * 4, &mut raw);
+                let red = ColorFormat::Rgba8.decode(&raw) == [255, 0, 0, 255];
+                let inside = (2..=5).contains(&x) && (1..=4).contains(&y);
+                assert_eq!(red, inside, "row {row} (y={y}), column {x}");
+            }
+        }
+
+        // disabling scissor (mode 0) ignores the scissor rect and fills the whole 8x8 buffer
+        registers[REG_SCISSORTEST_MODE] = 0;
+        let mut memory = ConsoleMemory::default();
+        assert_eq!(rasterize_shaded(&registers, &mut memory, &mut Resources::default(), &cover(-0.5, RED)), 64);
+    }
+
     #[test]
     fn clamp_to_border_reads_the_border_color() {
         let texture = |wrap: Wrap| BoundTexture {
@@ -3788,6 +3835,87 @@ mod tests {
                     let near = pixel.iter().zip(expected).all(|(&got, want)| got.abs_diff(want) <= 1);
                     assert!(near, "{renderer}, largest level {largest}, bias {bias}: {pixel:?}");
                 }
+            }
+        }
+    }
+
+    /// a texture of type 3 divides its coords by set 0's w at each pixel, not at the vertices,
+    /// w/o it Kirby Planet Robobot's metal cubes get diagonal streaks and its star map a white star
+    #[test]
+    fn a_projected_texture_divides_its_coordinates() {
+        const TEXTURE: u32 = 0x10000;
+        const IDENTITY: u32 = 0x1B << 5;
+        // across the 8x8 target u goes 0 to 3 and w 1 to 3, so u over w bends, v over w stays a half
+        let corners = [([-1.0, -1.0], [0.0, 0.5, 1.0]), ([3.0, -1.0], [6.0, 2.5, 5.0]), ([-1.0, 3.0], [0.0, 0.5, 1.0])];
+        // the texture's column at each of the target's, floor(8 * 3x / (1 + 2x)) at the pixels' centers
+        let columns = [1, 3, 4, 5, 6, 6, 7, 7];
+
+        // the same corners thru a vertex shader copying v0 and v1 out
+        let mut unit = ShaderUnit::new();
+        unit.descriptors[0] = 0xF | IDENTITY;
+        let mov = |to: u32, from: u32| 0x13 << 26 | to << 21 | from << 12;
+        unit.program[..3].copy_from_slice(&[mov(0, 0), mov(1, 1), 0x22 << 26]);
+        unit.prepare();
+        let inputs = corners.map(|([x, y], [u, v, w])| {
+            let mut input = [shader::ZERO; shader::INPUT_REGISTERS];
+            input[0] = [x, y, -0.5, 1.0];
+            input[1] = [u, v, w, 0.0];
+            input
+        });
+        let shaded = corners.map(|([x, y], [u, v, w])| Vertex {
+            clip: [x, y, -0.5, 1.0],
+            color: [1.0; 4],
+            texcoords: [[u, v], [0.0; 2], [0.0; 2]],
+            quaternion: [0.0, 0.0, 0.0, 1.0],
+            view: [0.0; 3],
+            texcoord0_w: w,
+        });
+
+        let mut registers = target_registers();
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[REG_TEXTURE0_DIMENSIONS] = 8 | 8 << 16;
+        registers[REG_TEXTURE0_ADDRESS] = TEXTURE >> 3;
+        registers[REG_TEXTURE0_PARAMETERS] = 3 << 28 | 2 << 8 | 2 << 12;
+        registers[0x0C0] = 0x3 | 0x3 << 16;
+        for stage in [0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8] {
+            registers[stage] = 0xF | 0xF << 16;
+        }
+        registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+        registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+        registers[REG_SHADER_OUTPUT_MAP + 1] = 0x1F10_0D0C;
+        registers[REG_VS_OUTPUT_MASK] = 0b11;
+        registers[REG_VIEWPORT_DEPTH_RANGE] = float24(-1.0);
+
+        // each column of the texture its own red, its tile's texels in Z order, A, B, G and R each
+        let texels: Vec<u8> = (0..64u8).flat_map(|i| [0xFF, 0, 0, 32 * (i & 1 | i >> 1 & 2 | i >> 2 & 4)]).collect();
+        #[cfg_attr(not(feature = "vulkan"), allow(unused_mut))]
+        let mut renderers = vec![("the CPU", Resources::default())];
+        #[cfg(feature = "vulkan")]
+        if let Ok(hardware) = hardware::Hardware::new() {
+            renderers.push(("the GPU", Resources { hardware: Some(hardware), ..Default::default() }));
+        }
+        for (renderer, mut resources) in renderers {
+            let unshaded = Vertices::Unshaded { vertex_shader: &unit, geometry_shader: &unit, inputs: &inputs, order: None };
+            // a w buffer and a z buffer each have their own fragment shader on the GPU
+            let cases = [("shaded", Vertices::Shaded(&shaded)), ("unshaded", unshaded)].into_iter().flat_map(|case| [(case, 0), (case, 1)]);
+            for ((from, vertices), z_buffer) in cases {
+                registers[REG_DEPTHMAP_ENABLE] = z_buffer;
+                let mut memory = ConsoleMemory::default();
+                memory.write(TEXTURE, &texels);
+                rasterize(&registers, &mut memory, &mut resources, vertices);
+                #[cfg(feature = "vulkan")]
+                if let Some(hardware) = resources.hardware.as_mut() {
+                    hardware.flush(&mut memory).unwrap();
+                }
+                let mut row = [0u8; 8];
+                for (x, red) in row.iter_mut().enumerate() {
+                    // the target's tile is in Z order too
+                    let at = (x & 1 | (x & 2) << 1 | (x & 4) << 2) as u32;
+                    let mut raw = [0u8; 4];
+                    memory.read(COLOR + at * 4, &mut raw);
+                    *red = ColorFormat::Rgba8.decode(&raw)[0] / 32;
+                }
+                assert_eq!(row, columns, "{renderer}, {from} vertices, z buffer {z_buffer}");
             }
         }
     }
@@ -3950,7 +4078,7 @@ mod tests {
         assert_eq!(differing, 0);
     }
 
-    /// blending, color masks and logic ops come out on the GPU like in software,
+    /// blending, color masks, logic ops, depth and stencil come out on the GPU like in software,
     /// over draws one after another that each do something else,
     /// like draws sharing a pipeline do when the GPU sets that as it goes
     /// each draw covers a row of its own, so none blends over another's
@@ -3981,17 +4109,26 @@ mod tests {
         let mut software = ConsoleMemory::default();
         let mut gpu = ConsoleMemory::default();
         let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
-        for round in 0..40 {
+        for round in 0..60 {
             let start: Vec<u8> = (0..64 * 4).map(|_| random(256) as u8).collect();
-            software.write(COLOR, &start);
-            gpu.write(COLOR, &start);
+            let depths: Vec<u8> = (0..64 * 4).map(|_| random(256) as u8).collect();
+            for memory in [&mut software, &mut gpu] {
+                memory.write(COLOR, &start);
+                memory.write(DEPTH, &depths);
+            }
             // software blends in floats and truncates, GPUs round, so a blended row can be a step off, a logic op's not at all
             let mut steps = [0u8; 8];
             for (k, steps) in steps.iter_mut().enumerate() {
                 let mut registers = target_registers();
                 if !logic_ops || random(2) == 0 {
                     let (color, alpha) = (random(6), random(6));
-                    let factors = [random(16), random(16), random(16), random(16)];
+                    let mut factors = [random(16), random(16), random(16), random(16)];
+                    // the one thing the GPU can't do, a min or max w/ its source weighed by what's in the buffer
+                    for (equation, factor) in [(color, 0), (alpha, 2)] {
+                        if matches!(equation, 3 | 4) && matches!(factors[factor], 4 | 5 | 8 | 9 | 14) {
+                            factors[factor] = 1;
+                        }
+                    }
                     registers[REG_COLOR_OPERATION] = 0x100;
                     registers[REG_BLEND_FUNC] =
                         color | alpha << 8 | factors[0] << 16 | factors[1] << 20 | factors[2] << 24 | factors[3] << 28;
@@ -4001,7 +4138,10 @@ mod tests {
                     registers[REG_COLOR_OPERATION] = 0;
                     registers[REG_LOGIC_OP] = random(16);
                 }
-                registers[REG_DEPTH_COLOR_MASK] = random(16) << 8;
+                // some blending takes the GPU more than one go, which can't show in the depth and the stencil
+                registers[REG_DEPTH_COLOR_MASK] = random(16) << 8 | random(8) << 4 | random(2) << 12 | random(2);
+                registers[REG_STENCIL_TEST] = random(256) << 24 | random(256) << 16 | 0xFF << 8 | random(8) << 4 | random(2);
+                registers[REG_STENCIL_OP] = random(8) << 8 | random(8) << 4 | random(8);
                 // a quarter above a byte, software truncates and the GPU rounds to the same byte
                 let color = std::array::from_fn(|_| (random(255) as f32 + 0.25) / 255.0);
                 rasterize_shaded(&registers, &mut software, &mut Resources::default(), &row(k as u32, color));
@@ -4016,6 +4156,9 @@ mod tests {
                     gpu.read(at, &mut b);
                     let off = a.iter().zip(&b).map(|(p, q)| p.abs_diff(*q)).max().unwrap_or(0);
                     assert!(off <= steps, "round {round}, row {y} is off by {off}, {a:?} against {b:?}");
+                    software.read(at - COLOR + DEPTH, &mut a);
+                    gpu.read(at - COLOR + DEPTH, &mut b);
+                    assert_eq!(a, b, "the depth and stencil of round {round}, row {y}");
                 }
             }
         }

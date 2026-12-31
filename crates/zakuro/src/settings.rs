@@ -26,9 +26,16 @@ pub enum Screens {
     TopOnly,
     BottomOnly,
     LargeTop,
+    /// the top screen in the window and the bottom one on a second display the compositor leases, a dual-screen
+    /// handheld's lower panel in gamescope, top over bottom in the window while there's none
+    SecondDisplay,
 }
 
 impl Screens {
+    // the second display is only built in on ARM Linux, see zakuro-gpu's build.rs
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub const ALL: [Screens; 6] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly, Screens::SecondDisplay];
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     pub const ALL: [Screens; 5] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly];
 
     pub fn name(self) -> &'static str {
@@ -38,6 +45,7 @@ impl Screens {
             Screens::TopOnly => "Top screen only",
             Screens::BottomOnly => "Bottom screen only",
             Screens::LargeTop => "Big top screen, small bottom one",
+            Screens::SecondDisplay => "Bottom screen on the second display",
         }
     }
 
@@ -48,7 +56,15 @@ impl Screens {
             Screens::TopOnly => ScreenLayout::TopOnly,
             Screens::BottomOnly => ScreenLayout::BottomOnly,
             Screens::LargeTop => ScreenLayout::LargeTop,
+            // the window's arrangement while the second display isn't there, the presenter shows the top screen alone
+            // while it is
+            Screens::SecondDisplay => ScreenLayout::Stacked,
         }
+    }
+
+    /// does the bottom screen go on the second display
+    pub fn second_display(self) -> bool {
+        self == Screens::SecondDisplay
     }
 
     /// the one after it, going round
@@ -125,6 +141,36 @@ impl Filter {
             Filter::Smooth => zakuro_gpu::ScreenFilter::Smooth,
             Filter::Sharp => zakuro_gpu::ScreenFilter::Sharp,
             Filter::Pixels => zakuro_gpu::ScreenFilter::Pixels,
+        }
+    }
+}
+
+/// how fast game card and SD reads finish
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadSpeed {
+    #[default]
+    Console,
+    Fast,
+    Instant,
+}
+
+impl ReadSpeed {
+    pub const ALL: [ReadSpeed; 3] = [ReadSpeed::Console, ReadSpeed::Fast, ReadSpeed::Instant];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ReadSpeed::Console => "Console",
+            ReadSpeed::Fast => "Fast",
+            ReadSpeed::Instant => "Instant",
+        }
+    }
+
+    pub fn read_speed(self) -> zakuro_core::ReadSpeed {
+        match self {
+            ReadSpeed::Console => zakuro_core::ReadSpeed::Console,
+            ReadSpeed::Fast => zakuro_core::ReadSpeed::Fast,
+            ReadSpeed::Instant => zakuro_core::ReadSpeed::Instant,
         }
     }
 }
@@ -518,6 +564,8 @@ pub struct GameSettings {
     pub depth_3d: Option<u32>,
     #[serde(deserialize_with = "or_default")]
     pub language: Option<Language>,
+    #[serde(deserialize_with = "or_default")]
+    pub read_speed: Option<ReadSpeed>,
     pub recompiled: Option<bool>,
 }
 
@@ -529,6 +577,9 @@ pub struct Settings {
     /// the console's system language, titles pick their localized text and files by it
     #[serde(deserialize_with = "or_default")]
     pub language: Language,
+    /// how fast game card and SD reads finish
+    #[serde(deserialize_with = "or_default")]
+    pub read_speed: ReadSpeed,
     #[serde(deserialize_with = "or_default")]
     pub renderer: Renderer,
     /// draw the 3D on the GPU instead of in software
@@ -598,6 +649,7 @@ impl Default for Settings {
         Settings {
             games: None,
             language: Language::English,
+            read_speed: ReadSpeed::Console,
             renderer: Renderer::Vulkan,
             hardware_rasterizer: true,
             resolution: 3,
@@ -661,6 +713,7 @@ impl GameSettings {
         settings.stereo = self.stereo.unwrap_or(settings.stereo);
         settings.depth_3d = self.depth_3d.unwrap_or(settings.depth_3d);
         settings.language = self.language.unwrap_or(settings.language);
+        settings.read_speed = self.read_speed.unwrap_or(settings.read_speed);
         settings.recompiled = self.recompiled.unwrap_or(settings.recompiled);
     }
 }

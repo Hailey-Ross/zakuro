@@ -90,7 +90,7 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     Light lights[8];
     // the procedural texture's registers, the config, the noise's u and v and its frequencies, then its table's config and offset
     uvec4 proctex[2];
-    // x, the fog's color
+    // x, the fog's color, y, the source factors a min or max weighs by, the colors' then the alpha's, 0 w/o any, z, the blend color
     uvec4 fog;
 };
 
@@ -562,15 +562,24 @@ void combine_stage(
     uint scale = registers.w;
     // a stage handing the previous color on as is changes nothing, the color's between 0 and 1 already
     // titles leave most stages like that, and the generic shader, which can't drop them at compile time, skips them at run time
-    bool passes = (source & 0x000F000Fu) == 0x000F000Fu && (operand & 0x700Fu) == 0u
+    bool passes = stage != 0u && (source & 0x000F000Fu) == 0x000F000Fu && (operand & 0x700Fu) == 0u
         && (combiner & 0x000F000Fu) == 0u && scale == 0u;
     if (!passes) {
         vec4 constant = unpack_color(tev[stage * 2u].w);
         vec4 rgb_in[3];
         vec4 alpha_in[3];
         for (uint i = 0u; i < 3u; i++) {
-            rgb_in[i] = source_value((source >> (i * 4u)) & 0xFu, primary, fragment_primary, fragment_secondary, textures, previous, held, constant);
-            alpha_in[i] = source_value((source >> (16u + i * 4u)) & 0xFu, primary, fragment_primary, fragment_secondary, textures, previous, held, constant);
+            uint c_src = (source >> (i * 4u)) & 0xFu;
+            uint a_src = (source >> (16u + i * 4u)) & 0xFu;
+            // nothing comes b4 stage 0, there the PICA takes its third source where it asks for the previous one
+            if (stage == 0u && c_src == 0xFu) {
+                c_src = (source >> 8u) & 0xFu;
+            }
+            if (stage == 0u && a_src == 0xFu) {
+                a_src = (source >> 24u) & 0xFu;
+            }
+            rgb_in[i] = source_value(c_src, primary, fragment_primary, fragment_secondary, textures, previous, held, constant);
+            alpha_in[i] = source_value(a_src, primary, fragment_primary, fragment_secondary, textures, previous, held, constant);
         }
         uint color_op = operation(combiner);
         uint alpha_op = operation(combiner >> 16);
@@ -625,6 +634,22 @@ float fragment_depth() {
 }
 #endif
 
+// a source factor by the PICA's number, one that reads the buffer can't be had here and comes out as one
+vec4 source_factor(uint factor, vec4 color, vec4 constant) {
+    switch (factor) {
+        case 0u: return vec4(0.0);
+        case 2u: return color;
+        case 3u: return 1.0 - color;
+        case 6u: return color.aaaa;
+        case 7u: return 1.0 - color.aaaa;
+        case 10u: return constant;
+        case 11u: return 1.0 - constant;
+        case 12u: return constant.aaaa;
+        case 13u: return 1.0 - constant.aaaa;
+        default: return vec4(1.0);
+    }
+}
+
 void main() {
     vec4 primary = clamp(in_color, 0.0, 1.0);
 
@@ -654,7 +679,7 @@ void main() {
         shade(textures, fragment_primary, fragment_secondary);
     }
 
-    vec4 previous = primary;
+    vec4 previous = vec4(0.0);
     // the buffer lags a stage behind, the first stage reads zero, the second the configured buffer color
     vec4 held = vec4(0.0);
     vec4 next_buffer = unpack_color(misc.y);
@@ -687,6 +712,11 @@ void main() {
         color.rgb = floor(factor * color.rgb + (1.0 - factor) * fog_color);
     }
     precise vec4 written = color / 255.0;
+    // vulkan's min and max leave the factors out, so the source goes there weighed already
+    if (DYNAMIC != 0u ? fog.y != 0u : (DEPTH_MODE & 8u) != 0u) {
+        vec4 constant = unpack_color(fog.z);
+        written *= vec4(source_factor(fog.y & 15u, written, constant).rgb, source_factor(fog.y >> 4, written, constant).a);
+    }
     out_color = written;
 
 #ifdef WRITES_DEPTH
