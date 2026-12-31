@@ -149,25 +149,25 @@ fn prune(rom: &Path, hints: &Path, out: &Path) -> Result<(), String> {
     all.dedup();
     let code = exe.text.base..exe.text.end();
     let inside: Vec<u32> = all.iter().copied().filter(|a| code.contains(&(a & !1))).collect();
-    let not_code = inside.iter().filter(|&&a| !starts_like_code(&exe.text, a)).count();
-    let inside: Vec<u32> = inside.into_iter().filter(|&a| starts_like_code(&exe.text, a)).collect();
+    let (inside, not_code): (Vec<u32>, Vec<u32>) = inside.into_iter().partition(|&a| starts_like_code(&exe.text, a));
     let keep = build::new_functions(&recomp3ds::discover::analyze(exe), &inside);
     let body: String = keep.iter().map(|a| format!("{a:08X}\n")).collect();
     std::fs::write(out, body).map_err(|e| format!("could not write {}, {e}", out.display()))?;
-    report(&format!("kept {} of {} hints, {} outside the code, {} on data", keep.len(), all.len(), all.len() - inside.len() - not_code, not_code));
+    report(&format!("kept {} of {} hints, {} outside the code, {} on data", keep.len(), all.len(), all.len() - inside.len() - not_code.len(), not_code.len()));
     Ok(())
 }
 
 /// players' findings can land on literals and tables inside the code: an ARM function starts with an unconditional
-/// instruction, and a Thumb one not on zero, an undefined opcode or the second half of a bl pair.
+/// instruction at a word, and a Thumb one not on zero, an undefined opcode or half of a bl pair.
 fn starts_like_code(text: &recomp3ds::image::Segment, address: u32) -> bool {
     if address & 1 == 1 {
         match text.read16(address & !1) {
+            Some(h) if h >> 11 == 0b11110 => text.read16((address & !1) + 2).is_some_and(|next| matches!(next >> 11, 0b11101 | 0b11111)),
             Some(h) => h != 0 && !matches!(h >> 11, 0b11101 | 0b11111) && h >> 8 != 0xDE,
             None => false,
         }
     } else {
-        text.read32(address).is_some_and(|w| w >> 28 == 0xE)
+        address & 3 == 0 && text.read32(address).is_some_and(|w| w >> 28 == 0xE)
     }
 }
 
@@ -235,5 +235,16 @@ mod tests {
         assert!(starts_like_code(&text, 0x10000D));
         assert!(!starts_like_code(&text, 0x10000F));
         assert!(!starts_like_code(&text, 0x100010));
+    }
+
+    #[test]
+    fn half_words_and_half_calls_are_not_code() {
+        // ARM bytes off a word, bl and blx pairs, then a first half alone
+        let halves: [u16; 9] = [0x0000, 0x0000, 0xE92D, 0xF000, 0xF801, 0xF000, 0xE802, 0xF000, 0x0000];
+        let text = Segment { base: 0x100000, bytes: halves.iter().flat_map(|h| h.to_le_bytes()).collect() };
+        assert!(!starts_like_code(&text, 0x100002));
+        assert!(starts_like_code(&text, 0x100007));
+        assert!(starts_like_code(&text, 0x10000B));
+        assert!(!starts_like_code(&text, 0x10000F));
     }
 }

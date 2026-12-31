@@ -113,6 +113,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
 
     map_special_pages(&mut system, app_bytes);
     let modded = map_code(&mut system, &title)?;
+    system.code_changed_by = if modded { Some("a mod") } else { updated.then_some("the update") };
     map_stack(&mut system, exheader.stack_size);
 
     system.kernel.heap_top = HEAP_VADDR;
@@ -241,9 +242,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
     system.hints = None;
     system.recompiled = None;
     let mut library = crate::recompiled::Library::open(path).map_err(|error| format!("could not load {}, {error}", path.display()))?;
-    let modded = crate::mods::code(title, system.config.data_dir.as_deref()).is_ok_and(|(_, modded)| modded);
-    if !library.checks_itself() && (modded || title.update().is_some()) {
-        let what = if modded { "a mod" } else { "the update" };
+    if let Some(what) = system.code_changed_by.filter(|_| !library.checks_itself()) {
         return Err(format!("{what} changed the game's code and {} can't tell where", path.display()));
     }
     log::info!("running recompiled code from {} from here on, {}", path.display(), library.describe());
@@ -254,7 +253,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
     for module in &system.cro.modules {
         library.place(&module.name, module.base, &mut system.memory);
     }
-    if !modded && title.update().is_none() {
+    if system.code_changed_by.is_none() {
         system.hints = Some(crate::hints::Hints::new(path, text));
     }
     system.recompiled = Some(library);
@@ -511,6 +510,74 @@ mod tests {
         std::fs::remove_file(rom).unwrap();
     }
 
+    /// a lib w/o any code, one that checks itself has origins
+    fn empty_library(dir: &std::path::Path, checks_itself: bool) -> std::path::PathBuf {
+        let mut source = String::new();
+        let mut symbols = vec![("recomp_abi", recomp_abi::ABI), ("recomp_entry_count", 0), ("recomp_module_count", 0)];
+        let mut tables = vec!["recomp_entries", "recomp_modules"];
+        if checks_itself {
+            symbols.push(("recomp_generation", recomp_abi::GENERATION));
+            tables.push("recomp_origins");
+        }
+        for (name, value) in symbols {
+            source.push_str(&format!("#[no_mangle] pub static {name}: u32 = {value};\n"));
+        }
+        for name in tables {
+            source.push_str(&format!("#[no_mangle] pub static {name}: [u64; 16] = [0; 16];\n"));
+        }
+        let name = if checks_itself { "checks" } else { "old" };
+        let file = dir.join(format!("{name}.rs"));
+        std::fs::write(&file, source).unwrap();
+        let library = dir.join(name).with_extension(std::env::consts::DLL_EXTENSION);
+        let built = std::process::Command::new("rustc")
+            .args(["--edition=2021", "--crate-type=cdylib", "-o"])
+            .args([&library, &file])
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        library
+    }
+
+    /// a lib swapped in goes by the code that's running, not by the mod files there are by then
+    #[test]
+    fn a_swap_goes_by_the_code_that_runs() {
+        let rom = rom("swap", &[0; 8]);
+        let data_dir = std::env::temp_dir().join(format!("zakuro-loader-{}-swap", std::process::id()));
+        let mods = crate::mods::dir(&data_dir, PROGRAM_ID);
+        std::fs::create_dir_all(&mods).unwrap();
+        let old = empty_library(&data_dir, false);
+        let checks = empty_library(&data_dir, true);
+        let code = mods.join("code.bin");
+        let config = || Config { data_dir: Some(data_dir.clone()), find_recompiled: true, ..Config::default() };
+
+        // the mod's files go while it runs
+        std::fs::write(&code, [0x11; 0x1000]).unwrap();
+        let mut modded = load(&rom, config()).unwrap();
+        std::fs::remove_file(&code).unwrap();
+        assert!(swap_recompiled(&mut modded, &old).unwrap_err().starts_with("a mod"));
+        swap_recompiled(&mut modded, &checks).unwrap();
+        assert!(modded.recompiled.is_some() && modded.hints.is_none());
+
+        // loaded again w/o the mod, whose files come while it runs
+        let mut clean = load(&rom, config()).unwrap();
+        std::fs::write(&code, [0x11; 0x1000]).unwrap();
+        for library in [&old, &checks] {
+            swap_recompiled(&mut clean, library).unwrap();
+            assert!(clean.recompiled.is_some() && clean.hints.is_some());
+        }
+
+        // the modded game's state brings its code along
+        clean.load_state(&modded.save_state().unwrap()).unwrap();
+        assert!(clean.hints.is_none());
+        assert!(swap_recompiled(&mut clean, &old).unwrap_err().starts_with("a saved state"));
+        swap_recompiled(&mut clean, &checks).unwrap();
+        assert!(clean.recompiled.is_some() && clean.hints.is_none());
+
+        drop((modded, clean));
+        std::fs::remove_dir_all(data_dir).unwrap();
+        std::fs::remove_file(rom).unwrap();
+    }
+
     /// a game given its update runs the update's code and has its DLC, an update or DLC of another game gets left out
     #[test]
     fn a_game_runs_with_its_update_and_dlc() {
@@ -528,6 +595,7 @@ mod tests {
         system.memory.read_bytes(0x0010_0000, &mut code);
         assert_eq!(code, [2; 12]);
         assert!(system.title.as_ref().unwrap().update().is_some());
+        assert_eq!(system.code_changed_by, Some("the update"));
         assert_eq!(system.dlc.iter().map(|dlc| dlc.title_id).collect::<Vec<_>>(), vec![dlc_id]);
 
         for path in [game, update, dlc, other] {

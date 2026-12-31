@@ -1,5 +1,6 @@
 //! save states, the whole console as it was at a moment, to go back to
-//! a file holds a header, then the state of everything but memory as postcard writes it, then each memory, all in LZ4
+//! a file holds a header, then the state of everything but memory as postcard writes it, then each memory, all in LZ4,
+//! and a last byte, 1 when a mod or an update changed the code, which older states lack
 //! a state is for the game it was saved from and the Zakuro version that saved it
 
 pub(crate) mod arrays;
@@ -143,6 +144,7 @@ impl System {
         for memory in [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram] {
             section(&mut out, memory);
         }
+        out.push(self.code_changed_by.is_some() as u8);
         Ok(out)
     }
 
@@ -165,6 +167,7 @@ impl System {
         let state = reader.section()?;
         let saved: Saved = postcard::from_bytes(&state).map_err(|error| format!("the state could not be read, {error}"))?;
         let memories = [reader.section()?, reader.section()?, reader.section()?, reader.section()?];
+        let code_changed = reader.0.first() == Some(&1);
         let phys = &self.memory.phys;
         let sizes = [phys.fcram.len(), phys.vram.len(), phys.dsp_ram.len(), phys.axi_wram.len()];
         if memories.iter().zip(sizes).any(|(memory, size)| memory.len() != size) {
@@ -178,6 +181,13 @@ impl System {
         }
 
         // all of it read, the console takes it
+        if code_changed {
+            self.code_changed_by.get_or_insert("a saved state");
+            // what was seen so far is the game's own code
+            if let Some(mut hints) = self.hints.take() {
+                hints.save();
+            }
+        }
         let phys = &mut self.memory.phys;
         for (memory, store) in memories.iter().zip([&mut phys.fcram, &mut phys.vram, &mut phys.dsp_ram, &mut phys.axi_wram]) {
             store.copy_from_slice(memory);
@@ -329,6 +339,42 @@ mod tests {
         crate::cheats::run(&mut system);
         system.memory.read_bytes(0x0800_0000, &mut byte);
         assert_eq!(byte, [1]);
+    }
+
+    /// a state w/ a mod's or an update's code ends the hints, keeping the ones from b4, any other state or a failed load leaves them on
+    #[test]
+    fn a_state_with_changed_code_ends_the_hints() {
+        let dir = std::env::temp_dir().join(format!("zakuro-state-{}-hints", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut system, _) = system_with_thread();
+        let clean = system.save_state().unwrap();
+        system.code_changed_by = Some("a mod");
+        let changed = system.save_state().unwrap();
+        system.code_changed_by = None;
+        assert_eq!((clean.last(), changed.last()), (Some(&0), Some(&1)));
+
+        let mut hints = crate::hints::Hints::new(&dir.join("lib.so"), 0x0010_0000..0x0020_0000);
+        hints.interpreted(0x0010_0100, false);
+        system.hints = Some(hints);
+        let file = dir.join("lib.hints");
+        system.load_state(&clean).unwrap();
+        // one from b4 states had the byte
+        system.load_state(&clean[..clean.len() - 1]).unwrap();
+        // cut short in the last memory
+        assert!(system.load_state(&changed[..changed.len() - 2]).is_err());
+        assert!(system.hints.is_some() && system.code_changed_by.is_none() && !file.exists());
+
+        system.load_state(&changed).unwrap();
+        assert!(system.hints.is_none());
+        assert_eq!(system.code_changed_by, Some("a saved state"));
+        assert!(std::fs::read_to_string(&file).unwrap().ends_with("\n00100100\n"));
+        // and it stays that way
+        system.load_state(&clean).unwrap();
+        assert!(system.hints.is_none() && system.code_changed_by.is_some());
+        assert_eq!(system.save_state().unwrap().last(), Some(&1));
+
+        drop(system);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// a state of another game, or not a state at all, gets turned down and nothing changes

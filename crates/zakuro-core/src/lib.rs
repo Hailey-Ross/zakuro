@@ -150,6 +150,8 @@ pub struct System {
     pub title: Option<Title>,
     /// the title's DLC
     pub dlc: Vec<zakuro_fs::Dlc>,
+    /// what made the running code differ from the game's own, stays till the next boot
+    pub(crate) code_changed_by: Option<&'static str>,
     /// the title's cheats, from its file in the data folder
     pub cheats: Vec<cheats::Cheat>,
     pub config: Config,
@@ -256,6 +258,7 @@ impl System {
             renderer: Box::new(SoftwareRenderer::default()),
             title: None,
             dlc: Vec::new(),
+            code_changed_by: None,
             cheats: Vec::new(),
             config,
             exited: false,
